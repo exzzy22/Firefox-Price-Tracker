@@ -45,7 +45,7 @@ https://addons.mozilla.org/en-US/firefox/addon/firefox-price-tracker/
 | ![Popup, light](screenshots/popup-light.png) | ![Dashboard, light](screenshots/dashboard-light.png) |
 | ![Popup, dark](screenshots/popup-dark.png) | ![Dashboard, dark](screenshots/dashboard-dark.png) |
 
-| Android: popup | Android: picker | Android: history |
+| Android: popup | Android: picker | Android: history & alerts |
 |----------------|-----------------|------------------|
 | ![Android popup](screenshots/android-popup.png) | ![Android picker](screenshots/android-picker.png) | ![Android history](screenshots/android-history.png) |
 
