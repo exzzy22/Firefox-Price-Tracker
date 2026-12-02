@@ -166,6 +166,51 @@ meets doesn't notify immediately. `sanitizeAlert` rejects non-positive
 bounds and `below >= above`; an invalid stored alert falls back to the
 global setting.
 
+### Unseen changes drive the badge
+
+When a confirmed change notifies, the background sets
+`unseenChange: { at, from, fromRaw }` on the item (`markUnseen` in
+[src/lib/tracking.ts](src/lib/tracking.ts)). A second change before the user
+looks keeps the oldest `from`, so the "▼ 12% · was €X" line compares with the
+price they last saw. Changes that don't notify (visits, the `notifyOn`/alert
+filter) aren't marked. The popup sorts marked items to the top; the dashboard
+highlights them and has a "Changed" filter.
+
+The mark clears per item through the `markSeen` message: opening the product
+from the popup or dashboard, opening its History, clicking its notification,
+or "Mark all as seen" (`markSeen` without a url). Opening the popup does
+**not** clear anything.
+
+The toolbar badge is **derived**: `syncBadge()` sets it to `unseenCount()`
+(active items with a mark) after every `withTracked()` write and once per
+wake-up, so the badge and the highlights can't disagree. `badgeCount` is
+kept in storage as a mirror of that number; it was a separate counter
+before 0.7 and must not be reused for anything else.
+
+### Archived items are never checked
+
+`archivedAt` pauses an item while keeping its history, alert and selector
+(`setArchived` message; `setArchivedState` drops `pending` and
+`unseenChange`). `selectDue()` skips archived items even for a forced or
+single-url check, and `checkAll` won't apply a result to an item archived
+while its page was being fetched. They're left out of the popup list, the
+dashboard's stats and the badge; the dashboard shows them under "Archived".
+
+A visit to an archived product still records its price, directly and
+quietly (`applyHit`: nothing in the background would ever confirm a pending
+price for it). Resuming deletes `archivedAt` and checks the item at once; the
+first change after resuming notifies normally. Tracking or picking a price on
+an archived product (`upsertItem`) resumes it too.
+
+### The all-time low is derived, never stored
+
+`allTimeLow(history)` in [src/lib/format.ts](src/lib/format.ts): the lowest
+recorded price, ties going to the earliest entry. It returns null when the
+history entries' own text names more than one currency. The UI uses
+`lowInfo()`, which stays null until the item has had two different prices.
+`isNewLow()` adds "new all-time low" to a notification when the committed
+price beats every earlier one.
+
 ### JS-rendered pages
 
 Some sites render prices client-side; the background `fetch()` only sees
@@ -204,7 +249,7 @@ those stay visit-updated.
 
 Popup, dashboard and content script send messages (`trackItem`,
 `removeItem`, `visitUpdate`, `manualSelectResult`, `importItems`,
-`setAlert`) instead of writing storage. The background serializes every read-modify-write through
+`setAlert`, `setArchived`, `markSeen`) instead of writing storage. The background serializes every read-modify-write through
 `withTracked()`, and `checkAll` fetches outside the lock and applies results
 to a fresh copy, so a slow check can't resurrect a removed item or drop one
 added meanwhile. Settings (`checkIntervalMinutes`, `notifyOn`) are still
@@ -235,10 +280,13 @@ See [src/lib/types.ts](src/lib/types.ts) for the canonical types. Summary:
   optional `image`, `failedChecks`, `currency`, `lastError`, `addedAt`,
   `pending`, `quietNextChange` — set by the v0.4 migration so the first
   post-upgrade re-reading doesn't notify, `alert` — per-item target
-  prices, see "Price alerts" above)
+  prices, see "Price alerts" above, `archivedAt` — see "Archived items"
+  above, `unseenChange` — see "Unseen changes" above; dropped on import,
+  since what the user has seen is per device)
 - `checkIntervalMinutes: number` — global, default 60
 - `notifyOn: 'any' | 'drop'` — notification filter, default `'any'`
-- `badgeCount: number` — unread price-change notifications
+- `badgeCount: number` — mirror of the toolbar badge: active items with an
+  `unseenChange` (derived, see "Unseen changes" above)
 - `lastRunAt: number` — end of the last background check (UI "checked …")
 - `normalizedV2: boolean` — migration flag; do not reuse this key
 - `normalizedV3: boolean` — migration flag (thousands-separator re-parse +

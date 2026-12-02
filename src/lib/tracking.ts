@@ -1,7 +1,7 @@
 // Pure tracked-item bookkeeping: history, price-change confirmation and
 // import validation. Kept free of browser APIs so it can be unit-tested.
 import { hasCurrencyMarker, normalizeCurrencyCode } from './price.js';
-import { isWebUrl } from './url.js';
+import { isWebUrl, productKey } from './url.js';
 import type { AlertSide, HistoryEntry, NotifyOn, PriceAlert, TrackedItem } from './types.js';
 
 export const HISTORY_LIMIT = 200;
@@ -16,6 +16,10 @@ export const CONFIRM_MIN_AGE_MS = 4 * 60_000;
 // Items the background can't read (JS-rendered, bot-protected) are only ever
 // updated by page visits, so those updates are accepted directly.
 export const FAIL_WARN_THRESHOLD = 2;
+
+export function isArchived(item: Pick<TrackedItem, 'archivedAt'>): boolean {
+  return typeof item.archivedAt === 'number' && item.archivedAt > 0;
+}
 
 export function appendHistory(item: TrackedItem, entry: HistoryEntry): void {
   item.history = Array.isArray(item.history) ? item.history : [];
@@ -73,7 +77,11 @@ export function applyHit(
 
   const pending = item.pending;
   const confirms = pending && pricesEqual(pending.price, hit.price) && now - pending.firstSeen >= CONFIRM_MIN_AGE_MS;
-  if (confirms || (source === 'visit' && (item.failedChecks ?? 0) >= FAIL_WARN_THRESHOLD)) {
+  // Nothing in the background would ever confirm a visit to an item it can't
+  // read, or to an archived one (archived items aren't checked), so those
+  // visits commit directly. Still quietly: the user saw the price.
+  const visitCommits = source === 'visit' && ((item.failedChecks ?? 0) >= FAIL_WARN_THRESHOLD || isArchived(item));
+  if (confirms || visitCommits) {
     const prev = item.lastPrice;
     const prevRaw = item.lastRaw;
     const quiet = source === 'visit' || pending?.source === 'visit' || !!item.quietNextChange;
@@ -127,6 +135,62 @@ export function notifyReason(item: Pick<TrackedItem, 'alert'>, prev: number, nex
   return null;
 }
 
+// Records a notified change for the popup/dashboard highlight. A change on
+// top of one the user hasn't seen keeps the older `from`: the mark compares
+// with the price they last saw, not with the one in between.
+export function markUnseen(item: TrackedItem, prev: number, prevRaw: string, now: number): void {
+  const kept = item.unseenChange;
+  item.unseenChange = kept && Number.isFinite(kept.from)
+    ? { at: now, from: kept.from, fromRaw: kept.fromRaw }
+    : { at: now, from: prev, fromRaw: prevRaw };
+}
+
+// The toolbar badge: active items with a change the user hasn't seen.
+export function unseenCount(list: TrackedItem[]): number {
+  return list.filter(i => !isArchived(i) && !!i.unseenChange).length;
+}
+
+// Archiving drops what only matters while an item is checked: a pending
+// price (nothing would confirm it) and the unseen mark (it leaves the badge).
+// Returns false when the item already was in that state.
+export function setArchivedState(item: TrackedItem, archived: boolean, now: number): boolean {
+  if (archived === isArchived(item)) return false;
+  if (archived) {
+    item.archivedAt = now;
+    item.pending = null;
+    delete item.unseenChange;
+  } else {
+    delete item.archivedAt;
+  }
+  return true;
+}
+
+export interface DueOptions {
+  now: number;
+  intervalMinutes: number;
+  // Check every active item, due or not.
+  force?: boolean;
+  // Check just this product.
+  url?: string;
+  // Only items whose pending price is old enough to confirm.
+  onlyPending?: boolean;
+}
+
+// Which items a background check fetches. Archived items never are, not
+// even when forced or asked for by url.
+export function selectDue(list: TrackedItem[], o: DueOptions): TrackedItem[] {
+  // 30 s of slack so an alarm firing a little early still finds items due.
+  const dueBefore = o.now - o.intervalMinutes * 60_000 + 30_000;
+  const targetKey = o.url ? productKey(o.url) : null;
+  return list.filter(item => {
+    if (!isWebUrl(item.url) || isArchived(item)) return false;
+    if (targetKey) return productKey(item.url) === targetKey;
+    const pendingReady = !!item.pending && o.now - item.pending.firstSeen >= CONFIRM_MIN_AGE_MS;
+    if (o.onlyPending) return pendingReady;
+    return !!o.force || pendingReady || (item.lastChecked || item.updatedAt || 0) <= dueBefore;
+  });
+}
+
 export function sanitizeImported(raw: unknown): TrackedItem | null {
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Record<string, unknown>;
@@ -142,8 +206,11 @@ export function sanitizeImported(raw: unknown): TrackedItem | null {
   const now = Date.now();
   const image = typeof o.image === 'string' && isWebUrl(o.image) ? o.image : null;
   const alert = sanitizeAlert(o.alert);
+  const archivedAt = num(o.archivedAt);
+  // unseenChange isn't imported: whether a change was seen is per device.
   return {
     ...(alert ? { alert } : {}),
+    ...(archivedAt != null && archivedAt > 0 ? { archivedAt } : {}),
     url: o.url,
     title: str(o.title) || o.url,
     lastPrice: num(o.lastPrice),

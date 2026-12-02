@@ -55,6 +55,8 @@ const ICONS: Record<string, string[]> = {
   download: ['M12 3v12', 'M7 10l5 5 5-5', 'M5 21h14'],
   upload: ['M12 21V9', 'M7 14l5-5 5 5', 'M5 3h14'],
   search: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M21 21l-4.35-4.35'],
+  archive: ['M3 4h18v4H3z', 'M5 8v12h14V8', 'M10 12h4'],
+  play: ['M7 4.5v15l12-7.5z'],
   tag: ['M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z', 'M7.5 7.5h.01']
 };
 
@@ -82,15 +84,21 @@ function pricedEntries(history: HistoryEntry[]): Array<{ ts: number; price: numb
 // [x0, x0 + w] x [y0, y0 + hgt].
 interface Box { x0: number; y0: number; w: number; hgt: number; }
 
-function stepPoints(entries: Array<{ ts: number; price: number }>, box: Box, now: number): Point[] {
+function scales(entries: Array<{ ts: number; price: number }>, box: Box, now: number) {
   const t0 = entries[0]!.ts;
   const t1 = Math.max(now, entries[entries.length - 1]!.ts + 1);
   const prices = entries.map(e => e.price);
   const min = Math.min(...prices);
   const max = Math.max(...prices);
   const span = max - min || 1;
-  const x = (t: number) => box.x0 + ((t - t0) / (t1 - t0)) * box.w;
-  const y = (p: number) => max === min ? box.y0 + box.hgt / 2 : box.y0 + (1 - (p - min) / span) * box.hgt;
+  return {
+    x: (t: number) => box.x0 + ((t - t0) / (t1 - t0)) * box.w,
+    y: (p: number) => max === min ? box.y0 + box.hgt / 2 : box.y0 + (1 - (p - min) / span) * box.hgt
+  };
+}
+
+function stepPoints(entries: Array<{ ts: number; price: number }>, box: Box, now: number): Point[] {
+  const { x, y } = scales(entries, box, now);
   const pts: Point[] = [];
   entries.forEach((e, i) => {
     if (i > 0) pts.push({ x: x(e.ts), y: y(entries[i - 1]!.price) });
@@ -119,12 +127,14 @@ export function sparkline(history: HistoryEntry[], trend: 'down' | 'up' | 'flat'
 
 // Larger history chart: price axis labels in a left gutter, dates below.
 // `width` should be the rendered width in CSS px so labels stay 12px on
-// phones instead of shrinking with the viewBox.
+// phones instead of shrinking with the viewBox. `low` puts a dot on the
+// all-time low, with `low.label` as its tooltip.
 export function historyChart(
   history: HistoryEntry[],
   formatValue: (n: number) => string,
   formatDate: (ts: number) => string,
   width = 640,
+  low: { ts: number; price: number; label: string } | null = null,
   now = Date.now()
 ): SVGSVGElement | null {
   const entries = pricedEntries(history);
@@ -159,5 +169,13 @@ export function historyChart(
   root.append(
     label(formatDate(entries[0]!.ts), box.x0, hgt - 10, 'start', 'chart-label chart-date'),
     label(formatDate(now), box.x0 + box.w, hgt - 10, 'end', 'chart-label chart-date'));
+  if (low) {
+    const { x, y } = scales(entries, box, now);
+    const dot = svg('circle', { cx: x(low.ts).toFixed(1), cy: y(low.price).toFixed(1), r: 4.5, class: 'chart-low' });
+    const tip = svg('title', {});
+    tip.textContent = low.label;
+    dot.append(tip);
+    root.append(dot);
+  }
   return root;
 }

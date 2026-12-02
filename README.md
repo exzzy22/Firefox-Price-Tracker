@@ -32,8 +32,14 @@ https://addons.mozilla.org/en-US/firefox/addon/firefox-price-tracker/
   flagged with the reason.
 - Price alerts per product: get notified only when the price drops to or
   below a target, rises to or above one, or either.
-- Dashboard with search, sorting, price-change badges, low/high, sparklines
-  and a full price history chart per item.
+- Products whose price changed since you last looked are highlighted
+  ("▼ 12% · was €99") and counted on the toolbar badge until you open them.
+- All-time low: marked in the history and chart, shown when a product is at
+  its lowest price, and called out in the notification for a new low.
+- Archive a product to stop checking it without losing its history, alert
+  or picked price; resume it any time.
+- Dashboard with search, sorting, Changed and Archived filters, price-change
+  badges, low/high, sparklines and a full price history chart per item.
 - Export / import a JSON backup (storage is local to each browser).
 - Runs on Firefox for Android (Fenix 142+) with the same code.
 - No tracking, no analytics, no remote resources.

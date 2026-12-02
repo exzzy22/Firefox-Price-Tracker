@@ -1,9 +1,20 @@
-import { cleanTitle, formatAlert, formatItemPrice, formatPct, formatPrice, lastChange, relativeTime } from './lib/format.js';
+import {
+  cleanTitle,
+  formatAlert,
+  formatDay,
+  formatItemPrice,
+  formatPct,
+  formatPrice,
+  lastChange,
+  lowInfo,
+  relativeTime,
+  unseenSummary
+} from './lib/format.js';
 import { h, icon } from './lib/dom.js';
 import { isWebUrl, productKey, siteName } from './lib/url.js';
 import type { GetPriceResponse, LastDetected, RunCheckResponse, TrackedItem } from './lib/types.js';
 
-import { FAIL_WARN_THRESHOLD, alertMatch } from './lib/tracking.js';
+import { FAIL_WARN_THRESHOLD, alertMatch, isArchived, pricesEqual } from './lib/tracking.js';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
   const el = document.getElementById(id);
@@ -46,6 +57,11 @@ function openTab(url: string): void {
   // the fresh tab become active.
   browser.tabs.create({ url, active: true }).catch(() => { /* ignore */ });
   window.close();
+}
+
+function markSeen(item: TrackedItem): void {
+  if (!item.unseenChange) return;
+  browser.runtime.sendMessage({ action: 'markSeen', url: item.url }).catch(() => { /* ignore */ });
 }
 
 function trackedForTab(): TrackedItem | undefined {
@@ -111,11 +127,24 @@ function changeBadge(item: TrackedItem): HTMLElement | null {
   }, `${down ? '▼' : '▲'} ${formatPct(ch.pct).replace(/^[−+]/, '')}`);
 }
 
+function setNote(...lines: Array<string | null>): void {
+  $('currentNote').replaceChildren(...lines.filter((l): l is string => !!l).map(l => h('div', {}, l)));
+}
+
+// Compares the price on display (the page's, or the last tracked one) with
+// the item's all-time low: at (or under) the low, the "All-time low" badge;
+// otherwise a "Lowest …" line for the note.
+function renderLow(item: TrackedItem, shown: number | null): string | null {
+  const low = lowInfo(item);
+  const atLow = !!low && typeof shown === 'number' && shown < low.price + 0.005;
+  $('currentLow').hidden = !atLow;
+  return low && !atLow ? `Lowest ${formatPrice(low.price, item.currency)} on ${formatDay(low.ts)}` : null;
+}
+
 function renderCurrent(): void {
   const card = $('currentCard');
   const titleEl = $('currentTitle');
   const priceEl = $('currentPrice');
-  const noteEl = $('currentNote');
   const badge = $('currentBadge');
   const trackBtn = $<HTMLButtonElement>('trackBtn');
   const pickBtn = $<HTMLButtonElement>('pickBtn');
@@ -126,6 +155,7 @@ function renderCurrent(): void {
   card.classList.remove('is-loading', 'is-empty');
   $('currentSite').textContent = site;
   badge.hidden = true;
+  $('currentLow').hidden = true;
   trackBtn.className = 'btn btn-primary';
   pickBtn.className = 'btn btn-secondary';
   trackBtn.textContent = 'Track price';
@@ -142,9 +172,21 @@ function renderCurrent(): void {
     card.classList.add('is-empty');
     titleEl.textContent = 'Open a product page to track its price';
     priceEl.textContent = '';
-    noteEl.textContent = 'Price Tracker only works on regular web pages.';
+    setNote('Price Tracker only works on regular web pages.');
     trackBtn.hidden = true;
     pickBtn.disabled = true;
+    return;
+  }
+
+  if (item && isArchived(item)) {
+    titleEl.textContent = cleanTitle(current?.title ?? item.title ?? activeTab?.title, site) || item.url;
+    priceEl.textContent = current ? formatPrice(current.price, current.currency, current.raw) : formatItemPrice(item);
+    badge.hidden = false;
+    badge.className = 'badge badge-neutral';
+    badge.textContent = 'Archived';
+    setNote(`Archived on ${formatDay(item.archivedAt)}. Its price isn’t checked until you resume it.`);
+    trackBtn.textContent = 'Resume tracking';
+    trackBtn.prepend(icon('play', 16));
     return;
   }
 
@@ -152,15 +194,15 @@ function renderCurrent(): void {
     titleEl.textContent = cleanTitle(item?.title ?? activeTab?.title, site) || 'No price found on this page';
     if (item) {
       priceEl.textContent = formatItemPrice(item);
-      noteEl.textContent = 'Not visible on the page right now — showing the last tracked price.';
       badge.hidden = false;
       badge.className = 'badge badge-neutral';
       badge.textContent = 'Tracked';
+      setNote('Not visible on the page right now — showing the last tracked price.', renderLow(item, item.lastPrice));
       trackBtn.hidden = true;
     } else {
       card.classList.add('is-empty');
       priceEl.textContent = '';
-      noteEl.textContent = 'No product price detected. Use Pick price and click the price on the page.';
+      setNote('No product price detected. Use Pick price and click the price on the page.');
       trackBtn.hidden = true;
       pickBtn.className = 'btn btn-primary';
     }
@@ -173,23 +215,28 @@ function renderCurrent(): void {
     badge.hidden = false;
     badge.className = 'badge badge-neutral';
     badge.textContent = 'Tracked';
-    const same = typeof item.lastPrice === 'number' && Math.abs(item.lastPrice - current.price) < 0.005;
-    if (same) {
+    const low = renderLow(item, current.price);
+    if (pricesEqual(item.lastPrice, current.price)) {
       trackBtn.disabled = true;
       trackBtn.textContent = 'Tracking';
       trackBtn.prepend(icon('check', 16));
       const since = item.addedAt ?? item.history?.[0]?.ts;
-      noteEl.textContent = since ? `Tracking since ${new Date(since).toLocaleDateString()}` : '';
+      setNote(since ? `Tracking since ${formatDay(since)}` : null, low);
     } else {
       trackBtn.textContent = 'Update price';
-      noteEl.textContent = `Last tracked price ${formatItemPrice(item)}`;
+      setNote(`Last tracked price ${formatItemPrice(item)}`, low);
     }
   } else {
-    noteEl.textContent = 'Wrong price? Use Pick price to choose it on the page.';
+    setNote('Wrong price? Use Pick price to choose it on the page.');
   }
 }
 
 function itemMeta(item: TrackedItem): HTMLElement {
+  const unseen = unseenSummary(item);
+  if (unseen) {
+    return h('div', { className: `item-meta is-changed is-${unseen.trend}` },
+      `${unseen.text} · ${relativeTime(item.unseenChange?.at, Date.now(), 'short')}`);
+  }
   if ((item.failedChecks ?? 0) >= FAIL_WARN_THRESHOLD) {
     return h('div', { className: 'item-meta is-warning', title: 'Background checks keep failing. Opening the page updates the price.' },
       icon('alert', 13), `${item.lastError || 'Can’t check'} · open to refresh`);
@@ -201,6 +248,7 @@ function itemMeta(item: TrackedItem): HTMLElement {
   const alertText = formatAlert(item);
   const reached = alertMatch(item.alert, item.lastPrice);
   return h('div', { className: 'item-meta' }, `${siteName(item.url)} · ${relativeTime(item.lastChecked || item.updatedAt, Date.now(), 'short')}`,
+    lowInfo(item)?.current ? h('span', { className: 'item-low' }, 'All-time low') : null,
     alertText
       ? h('span', { className: `item-alert${reached ? ` is-${reached}` : ''}`, title: `Alert ${alertText}` },
         icon('bell', 11), h('span', { className: 'item-alert-text' }, alertText))
@@ -234,30 +282,50 @@ function renderItem(item: TrackedItem): HTMLElement {
     browser.runtime.sendMessage({ action: 'removeItem', url: item.url }).catch(() => { /* ignore */ });
   });
 
+  const unseen = !!item.unseenChange;
+  // An unseen change has its "▼ 12% · was €X" line in the meta already.
   const main = h('button', { className: 'item-main', title: `Open ${site}` },
     thumb(item.image, site, 'thumb'),
     h('div', { className: 'item-text' },
-      h('div', { className: 'item-title' }, title),
+      h('div', { className: 'item-title' },
+        unseen ? h('span', { className: 'unseen-dot', title: 'Changed since you last looked' }) : null,
+        title),
       itemMeta(item)),
     h('div', { className: 'item-price-col' },
       h('div', { className: 'item-price' }, formatItemPrice(item)),
-      changeBadge(item)));
-  main.addEventListener('click', () => openTab(item.url));
+      unseen ? null : changeBadge(item)));
+  main.addEventListener('click', () => {
+    markSeen(item);
+    openTab(item.url);
+  });
 
-  return h('li', { className: 'item' }, main, remove);
+  return h('li', { className: `item${unseen ? ' is-unseen' : ''}` }, main, remove);
 }
 
 function renderList(): void {
   const list = $('list');
-  $('count').textContent = tracked.length ? String(tracked.length) : '';
-  if (!tracked.length) {
+  // Newest first, with unseen changes on top. Archived items stay on the
+  // dashboard.
+  const active = tracked.filter(i => !isArchived(i)).reverse();
+  const unseen = active.filter(i => i.unseenChange);
+  const ordered = [...unseen, ...active.filter(i => !i.unseenChange)];
+  const archived = tracked.length - active.length;
+
+  $('count').textContent = active.length ? String(active.length) : '';
+  $('unseenBar').hidden = !unseen.length;
+  $('unseenText').textContent = `${unseen.length} price change${unseen.length === 1 ? '' : 's'} since you last looked`;
+  const archivedLink = $('archivedLink');
+  archivedLink.hidden = !archived;
+  archivedLink.textContent = `${archived} archived item${archived === 1 ? '' : 's'}`;
+
+  if (!active.length) {
     list.replaceChildren(h('li', { className: 'empty' },
       icon('tag', 22),
-      h('strong', {}, 'Nothing tracked yet'),
+      h('strong', {}, archived ? 'Nothing being tracked right now' : 'Nothing tracked yet'),
       h('span', {}, 'Open a product page and press Track price. You’ll get a notification when the price changes.')));
     return;
   }
-  list.replaceChildren(...tracked.slice().reverse().map(renderItem));
+  list.replaceChildren(...ordered.map(renderItem));
 }
 
 async function loadTracked(): Promise<void> {
@@ -266,7 +334,15 @@ async function loadTracked(): Promise<void> {
   lastRunAt = typeof data.lastRunAt === 'number' ? data.lastRunAt : null;
 }
 
+async function resumeCurrent(item: TrackedItem): Promise<void> {
+  $<HTMLButtonElement>('trackBtn').disabled = true;
+  const res = await browser.runtime.sendMessage({ action: 'setArchived', url: item.url, archived: false }) as { saved?: boolean } | undefined;
+  setStatus(res?.saved ? 'Resumed · checking the price' : 'Could not resume', 4000);
+}
+
 async function trackCurrent(): Promise<void> {
+  const item = trackedForTab();
+  if (item && isArchived(item)) return resumeCurrent(item);
   if (!current || !activeTab?.url) return;
   const btn = $<HTMLButtonElement>('trackBtn');
   btn.disabled = true;
@@ -329,8 +405,12 @@ async function init(): Promise<void> {
   $('pickBtn').addEventListener('click', () => { pickElement().catch(() => { /* ignore */ }); });
   $('refreshBtn').addEventListener('click', () => { refresh().catch(() => { /* ignore */ }); });
   $('openDetailsBtn').addEventListener('click', () => openTab(browser.runtime.getURL('details.html')));
-
-  browser.runtime.sendMessage({ action: 'clearBadge' }).catch(() => { /* ignored */ });
+  $('archivedLink').addEventListener('click', () => openTab(browser.runtime.getURL('details.html#archived')));
+  $('seenAllBtn').addEventListener('click', () => {
+    browser.runtime.sendMessage({ action: 'markSeen' }).catch(() => setStatus('Could not update', 3000));
+  });
+  // Opening the popup leaves the badge alone: it counts the highlighted
+  // items, which clear one by one or with "Mark all as seen".
 
   activeTab = await getActiveTab();
   await loadTracked();

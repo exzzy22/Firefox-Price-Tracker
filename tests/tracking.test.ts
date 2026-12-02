@@ -1,6 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CONFIRM_MIN_AGE_MS, FAIL_WARN_THRESHOLD, alertMatch, applyHit, notifyReason, sanitizeAlert, sanitizeImported } from '../src/lib/tracking.ts';
+import {
+  CONFIRM_MIN_AGE_MS,
+  FAIL_WARN_THRESHOLD,
+  alertMatch,
+  applyHit,
+  isArchived,
+  markUnseen,
+  notifyReason,
+  sanitizeAlert,
+  sanitizeImported,
+  selectDue,
+  setArchivedState,
+  unseenCount
+} from '../src/lib/tracking.ts';
 import type { TrackedItem } from '../src/lib/types.ts';
 
 const T0 = 1_700_000_000_000;
@@ -162,4 +175,130 @@ test('sanitizeImported keeps a valid alert and drops a broken one', () => {
   assert.deepEqual(ok.alert, { below: 50, above: null });
   const bad = sanitizeImported({ url: 'https://shop.test/p/1', alert: { below: 'x' } })!;
   assert.equal(bad.alert, undefined);
+});
+
+// --- Archive -----------------------------------------------------------
+
+const HOUR = 3_600_000;
+const due = (list: TrackedItem[], extra: Partial<Parameters<typeof selectDue>[1]> = {}) =>
+  selectDue(list, { now: T0 + 2 * HOUR, intervalMinutes: 60, ...extra }).map(i => i.url);
+
+test('selectDue picks items whose interval has passed', () => {
+  const old = make(10, { url: 'https://shop.test/p/old', lastChecked: T0 });
+  const fresh = make(10, { url: 'https://shop.test/p/fresh', lastChecked: T0 + 2 * HOUR - 60_000 });
+  assert.deepEqual(due([old, fresh]), ['https://shop.test/p/old']);
+  assert.deepEqual(due([old, fresh], { force: true }), ['https://shop.test/p/old', 'https://shop.test/p/fresh']);
+  assert.deepEqual(due([old, fresh], { url: 'https://shop.test/p/fresh?utm_source=x' }), ['https://shop.test/p/fresh']);
+});
+
+test('archived items are never checked, not even when forced or asked for', () => {
+  const item = make(10, { lastChecked: T0, archivedAt: T0 + HOUR, pending: { price: 9, raw: '€9', firstSeen: T0 } });
+  assert.deepEqual(due([item]), []);
+  assert.deepEqual(due([item], { force: true }), []);
+  assert.deepEqual(due([item], { url: item.url }), []);
+  assert.deepEqual(due([item], { onlyPending: true }), []);
+});
+
+test('archiving drops the pending price and the unseen mark; resuming makes it due again', () => {
+  const item = make(10, {
+    lastChecked: T0,
+    pending: { price: 9, raw: '€9', firstSeen: T0 },
+    unseenChange: { at: T0, from: 12, fromRaw: '€12' }
+  });
+  assert.equal(setArchivedState(item, true, T0 + HOUR), true);
+  assert.equal(isArchived(item), true);
+  assert.equal(item.archivedAt, T0 + HOUR);
+  assert.equal(item.pending, null);
+  assert.equal(item.unseenChange, undefined);
+  assert.equal(setArchivedState(item, true, T0 + 2 * HOUR), false, 'already archived');
+  assert.equal(item.archivedAt, T0 + HOUR, 'keeps the original date');
+
+  assert.equal(setArchivedState(item, false, T0 + 2 * HOUR), true);
+  assert.equal(isArchived(item), false);
+  assert.equal('archivedAt' in item, false);
+  assert.deepEqual(due([item], { url: item.url }), [item.url]);
+  assert.equal(setArchivedState(item, false, T0 + 2 * HOUR), false, 'already active');
+});
+
+test('archiving keeps history, alert and selector', () => {
+  const item = make(10, { selector: '.price', alert: { below: 8, above: null } });
+  setArchivedState(item, true, T0);
+  setArchivedState(item, false, T0 + 1);
+  assert.equal(item.selector, '.price');
+  assert.deepEqual(item.alert, { below: 8, above: null });
+  assert.equal(item.history.length, 1);
+});
+
+test('a visit to an archived item records the new price directly and quietly', () => {
+  const item = make(50, { archivedAt: T0 });
+  const r = applyHit(item, hit(45), 'visit', T0 + 1000);
+  assert.equal(r.changed, true);
+  assert.equal(r.notify, null);
+  assert.equal(r.pending, false);
+  assert.equal(item.lastPrice, 45);
+  assert.equal(item.pending, null);
+});
+
+test('null and absent archivedAt both mean active', () => {
+  assert.equal(isArchived({ archivedAt: null }), false);
+  assert.equal(isArchived({}), false);
+  assert.equal(isArchived({ archivedAt: T0 }), true);
+});
+
+// --- Unseen changes ------------------------------------------------------
+
+test('markUnseen records the price the user last saw', () => {
+  const item = make(90);
+  markUnseen(item, 100, '€100', T0);
+  assert.deepEqual(item.unseenChange, { at: T0, from: 100, fromRaw: '€100' });
+});
+
+test('a second change before the user looks keeps the oldest price', () => {
+  const item = make(80);
+  markUnseen(item, 100, '€100', T0);
+  markUnseen(item, 90, '€90', T0 + HOUR);
+  assert.deepEqual(item.unseenChange, { at: T0 + HOUR, from: 100, fromRaw: '€100' });
+});
+
+test('a mark cleared by the user starts over on the next change', () => {
+  const item = make(80);
+  markUnseen(item, 100, '€100', T0);
+  delete item.unseenChange;
+  markUnseen(item, 90, '€90', T0 + HOUR);
+  assert.deepEqual(item.unseenChange, { at: T0 + HOUR, from: 90, fromRaw: '€90' });
+});
+
+test('the badge counts active items with an unseen change', () => {
+  const mark = { at: T0, from: 1, fromRaw: '€1' };
+  const list = [
+    make(1, { url: 'https://shop.test/a', unseenChange: mark }),
+    make(1, { url: 'https://shop.test/b', unseenChange: mark }),
+    make(1, { url: 'https://shop.test/c', unseenChange: null }),
+    make(1, { url: 'https://shop.test/d' }),
+    make(1, { url: 'https://shop.test/e', unseenChange: mark, archivedAt: T0 })
+  ];
+  assert.equal(unseenCount(list), 2);
+  assert.equal(unseenCount([]), 0);
+});
+
+// --- Backups -------------------------------------------------------------
+
+test('an archived item survives an export/import round trip; the unseen mark does not', () => {
+  const item = make(10, {
+    archivedAt: T0 + 5,
+    alert: { below: 8, above: null },
+    unseenChange: { at: T0, from: 12, fromRaw: '€12' }
+  });
+  const back = sanitizeImported(JSON.parse(JSON.stringify(item)))!;
+  assert.equal(back.archivedAt, T0 + 5);
+  assert.deepEqual(back.alert, { below: 8, above: null });
+  assert.equal(back.unseenChange, undefined);
+  assert.equal(isArchived(back), true);
+});
+
+test('sanitizeImported ignores a broken archivedAt', () => {
+  for (const archivedAt of ['yes', -1, 0, null]) {
+    const back = sanitizeImported({ url: 'https://shop.test/p/1', archivedAt })!;
+    assert.equal('archivedAt' in back, false, String(archivedAt));
+  }
 });

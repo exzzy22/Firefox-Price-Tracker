@@ -5,7 +5,7 @@
 // script send messages instead of writing storage themselves, and every
 // read-modify-write goes through withTracked(), so a long background check
 // can no longer overwrite an item added or removed while it was running.
-import { formatPct, formatPrice, cleanTitle } from './lib/format.js';
+import { formatPct, formatPrice, cleanTitle, isNewLow } from './lib/format.js';
 import { dmTarget, fetchDmPrice } from './lib/dmstore.js';
 import { fetchKwPrice, kwTarget } from './lib/kwstore.js';
 import {
@@ -15,13 +15,17 @@ import {
   normalizeRaw
 } from './lib/price.js';
 import {
-  CONFIRM_MIN_AGE_MS,
   HISTORY_LIMIT,
   applyHit,
   commitPrice,
+  isArchived,
+  markUnseen,
   notifyReason,
   sanitizeAlert,
   sanitizeImported,
+  selectDue,
+  setArchivedState,
+  unseenCount,
   type NotifyReason
 } from './lib/tracking.js';
 import { cleanUrl, isWebUrl, productKey, siteName } from './lib/url.js';
@@ -35,6 +39,7 @@ import type {
   RunCheckMessage,
   RunCheckResponse,
   SetAlertMessage,
+  SetArchivedMessage,
   TrackedItem,
   VisitUpdateMessage
 } from './lib/types.js';
@@ -60,13 +65,19 @@ const action = browser.action ?? browser.browserAction;
 
 let trackedQueue: Promise<unknown> = Promise.resolve();
 
-// Serialized read-modify-write of the tracked list.
+async function readTrackedNow(): Promise<TrackedItem[]> {
+  const { tracked } = await browser.storage.local.get('tracked');
+  return Array.isArray(tracked) ? tracked : [];
+}
+
+// Serialized read-modify-write of the tracked list. The badge is derived from
+// the list, so it is brought up to date after every write.
 function withTracked<T>(fn: (list: TrackedItem[]) => T | Promise<T>): Promise<T> {
   const run = trackedQueue.then(async () => {
-    const { tracked } = await browser.storage.local.get('tracked');
-    const list: TrackedItem[] = Array.isArray(tracked) ? tracked : [];
+    const list = await readTrackedNow();
     const result = await fn(list);
     await browser.storage.local.set({ tracked: list });
+    await syncBadge(list);
     return result;
   });
   trackedQueue = run.catch(() => { /* keep the queue alive; caller sees the error */ });
@@ -75,8 +86,7 @@ function withTracked<T>(fn: (list: TrackedItem[]) => T | Promise<T>): Promise<T>
 
 async function readTracked(): Promise<TrackedItem[]> {
   await trackedQueue;
-  const { tracked } = await browser.storage.local.get('tracked');
-  return Array.isArray(tracked) ? tracked : [];
+  return readTrackedNow();
 }
 
 interface Settings {
@@ -110,19 +120,21 @@ async function setBadge(count: number): Promise<void> {
   }
 }
 
-async function incrementBadge(): Promise<void> {
-  const { badgeCount } = await browser.storage.local.get('badgeCount');
-  const next = (Number(badgeCount) || 0) + 1;
-  await browser.storage.local.set({ badgeCount: next });
-  await setBadge(next);
+// What the badge shows now; null until the first sync of this wake-up.
+let shownBadge: number | null = null;
+
+// The badge counts the items with an unseen change, so the badge and the
+// highlighted items always agree. badgeCount (a separate counter before
+// 0.7) is kept as a mirror of it.
+async function syncBadge(list: TrackedItem[]): Promise<void> {
+  const count = unseenCount(list);
+  if (count === shownBadge) return;
+  shownBadge = count;
+  await browser.storage.local.set({ badgeCount: count });
+  await setBadge(count);
 }
 
-async function clearBadge(): Promise<void> {
-  await browser.storage.local.set({ badgeCount: 0 });
-  await setBadge(0);
-}
-
-function notifyPriceChange(item: TrackedItem, prev: number, prevRaw: string, reason: NotifyReason): void {
+function notifyPriceChange(item: TrackedItem, prev: number, prevRaw: string, reason: NotifyReason, newLow: boolean): void {
   const next = item.lastPrice as number;
   const title = cleanTitle(item.title, siteName(item.url)) || item.url;
   const from = formatPrice(prev, item.currency, prevRaw);
@@ -131,11 +143,12 @@ function notifyPriceChange(item: TrackedItem, prev: number, prevRaw: string, rea
   const pct = prev > 0 ? ` (${formatPct(((next - prev) / prev) * 100)})` : '';
   const target = reason === 'change' ? null : item.alert?.[reason];
   const why = target != null ? ` · reached your ${formatPrice(target, item.currency)} alert` : '';
+  const low = newLow ? ' · new all-time low' : '';
   browser.notifications.create(`${NOTIFY_PREFIX}${item.url}`, {
     type: 'basic',
     iconUrl: browser.runtime.getURL('icons/icon-128.png'),
     title: `${arrow} ${to}${pct}`,
-    message: `${title}\nwas ${from}${why}`
+    message: `${title}\nwas ${from}${why}${low}`
   });
 }
 
@@ -257,15 +270,7 @@ async function doCheck(options: CheckOptions): Promise<RunCheckResponse> {
   const start = Date.now();
   const { intervalMinutes, notifyOn } = await getSettings();
   const list = await readTracked();
-  const dueBefore = start - intervalMinutes * 60_000 + 30_000;
-  const targetKey = options.url ? productKey(options.url) : null;
-  const due = list.filter(item => {
-    if (!isWebUrl(item.url)) return false;
-    if (targetKey) return productKey(item.url) === targetKey;
-    const pendingReady = !!item.pending && start - item.pending.firstSeen >= CONFIRM_MIN_AGE_MS;
-    if (options.onlyPending) return pendingReady;
-    return options.force || pendingReady || (item.lastChecked || item.updatedAt || 0) <= dueBefore;
-  });
+  const due = selectDue(list, { ...options, now: start, intervalMinutes });
 
   const observations = new Map<string, Observation>();
   await pool(due, CHECK_CONCURRENCY, async item => {
@@ -275,12 +280,13 @@ async function doCheck(options: CheckOptions): Promise<RunCheckResponse> {
   let changed = 0;
   let failed = 0;
   let needsConfirm = false;
-  const notifications: Array<{ item: TrackedItem; prev: number; prevRaw: string; reason: NotifyReason }> = [];
+  const notifications: Array<{ item: TrackedItem; prev: number; prevRaw: string; reason: NotifyReason; newLow: boolean }> = [];
   await withTracked(fresh => {
     const now = Date.now();
     for (const item of fresh) {
       const obs = observations.get(item.url);
-      if (!obs) continue;
+      // Archived while its page was being fetched: leave it alone.
+      if (!obs || isArchived(item)) continue;
       item.lastChecked = now;
       if (!obs.ok) {
         item.failedChecks = (item.failedChecks ?? 0) + 1;
@@ -296,15 +302,15 @@ async function doCheck(options: CheckOptions): Promise<RunCheckResponse> {
       if (result.changed) changed++;
       if (result.notify) {
         const reason = notifyReason(item, result.notify.prev, item.lastPrice as number, notifyOn);
-        if (reason) notifications.push({ item, ...result.notify, reason });
+        if (reason) {
+          markUnseen(item, result.notify.prev, result.notify.prevRaw, now);
+          notifications.push({ item, ...result.notify, reason, newLow: isNewLow(item) });
+        }
       }
     }
   });
 
-  for (const n of notifications) {
-    notifyPriceChange(n.item, n.prev, n.prevRaw, n.reason);
-    await incrementBadge();
-  }
+  for (const n of notifications) notifyPriceChange(n.item, n.prev, n.prevRaw, n.reason, n.newLow);
   if (needsConfirm) await scheduleConfirm();
   await browser.storage.local.set({ lastRunAt: Date.now() });
   return { checked: due.length, skipped: list.length - due.length, changed, failed, durationMs: Date.now() - start };
@@ -345,6 +351,8 @@ async function upsertItem(pick: PickedItem): Promise<void> {
       list.push(newItem(pick, price, raw, now));
       return;
     }
+    // Tracking (or picking a price on) an archived product brings it back.
+    setArchivedState(existing, false, now);
     if (pick.selector !== undefined && pick.selector !== null) existing.selector = pick.selector;
     if (pick.image && !existing.image) existing.image = pick.image;
     if (pick.title && (!existing.title || existing.title === existing.url)) existing.title = pick.title;
@@ -393,6 +401,32 @@ async function setAlert(msg: SetAlertMessage): Promise<boolean> {
     if (alert) item.alert = alert;
     else delete item.alert;
     return true;
+  });
+}
+
+// Archive (pause) or resume an item. A resumed item is checked right away.
+// Its first change after resuming notifies like any other: it is a real
+// change since the user last saw the price, however long ago that was
+// (visits while archived keep the recorded price current).
+// Returns false for an unknown item.
+async function setArchived(msg: SetArchivedMessage): Promise<boolean> {
+  const { found, changed } = await withTracked(list => {
+    const item = findByUrl(list, msg.url);
+    return { found: !!item, changed: !!item && setArchivedState(item, msg.archived, Date.now()) };
+  });
+  if (changed && !msg.archived) {
+    checkAll({ url: msg.url }).catch(err => console.warn('PriceTracker: check after resume failed', err));
+  }
+  return found;
+}
+
+// Clears the unseen-change mark of one item, or of all of them.
+async function markSeen(url?: string): Promise<void> {
+  const key = url ? productKey(url) : null;
+  await withTracked(list => {
+    for (const item of list) {
+      if (item.unseenChange && (!key || productKey(item.url) === key)) delete item.unseenChange;
+    }
   });
 }
 
@@ -540,12 +574,14 @@ browser.storage.onChanged.addListener((changes, area) => {
 // Clicking a price-change notification opens the tracked product page. The url
 // is decoded from the notification id (see notifyPriceChange), so this works on
 // desktop and Android and survives event-page suspend/respawn.
+// The user has now seen the change, so its mark is cleared too.
 browser.notifications.onClicked.addListener(id => {
   if (typeof id !== 'string' || !id.startsWith(NOTIFY_PREFIX)) return;
   const url = id.slice(NOTIFY_PREFIX.length);
   if (url) {
     browser.tabs.create({ url, active: true }).catch(err =>
       console.warn('PriceTracker: failed to open notification target', err));
+    markSeen(url).catch(err => console.warn('PriceTracker: could not clear the change mark', err));
   }
   browser.notifications.clear(id).catch(() => { /* already dismissed */ });
 });
@@ -557,9 +593,9 @@ browser.runtime.onMessage.addListener(async (msg: Message) => {
       const m = msg as RunCheckMessage;
       return checkAll({ force: Boolean(m.force), url: m.url });
     }
-    case 'clearBadge':
-      await clearBadge();
-      return { cleared: true };
+    case 'markSeen':
+      await markSeen(typeof msg.url === 'string' ? msg.url : undefined);
+      return { ok: true };
     case 'manualSelectResult':
     case 'trackItem':
       await upsertItem(msg.item);
@@ -574,6 +610,8 @@ browser.runtime.onMessage.addListener(async (msg: Message) => {
       return importItems(Array.isArray(msg.items) ? msg.items : []);
     case 'setAlert':
       return { saved: await setAlert(msg) };
+    case 'setArchived':
+      return { saved: await setArchived(msg) };
     default:
       return;
   }
@@ -581,3 +619,8 @@ browser.runtime.onMessage.addListener(async (msg: Message) => {
 
 ensureMigrated();
 ensureAlarm().catch(err => console.warn('PriceTracker: alarm setup failed', err));
+// The toolbar badge doesn't survive a browser restart; restore it. Queued
+// like a write so it can't overwrite the count of a write that started later.
+trackedQueue = trackedQueue
+  .then(async () => syncBadge(await readTrackedNow()))
+  .catch(err => console.warn('PriceTracker: badge setup failed', err));

@@ -60,6 +60,20 @@ export interface TrackedItem {
   quietNextChange?: boolean;
   // Target prices set by the user. Absent (or null) means no alert.
   alert?: PriceAlert | null;
+  // When the user archived the item. Archived items keep their history and
+  // alert but aren't checked in the background; absent (or null) = active.
+  archivedAt?: number | null;
+  // A notified price change the user hasn't looked at yet. Drives the
+  // highlight in the popup and dashboard and the toolbar badge count.
+  unseenChange?: UnseenChange | null;
+}
+
+// `from` is the price the user last saw: when several changes arrive before
+// they look, it stays the oldest one.
+export interface UnseenChange {
+  at: number;
+  from: number;
+  fromRaw: string;
 }
 
 // Per-item price alert. While one is set it replaces the global `notifyOn`
@@ -89,6 +103,8 @@ export type NotifyOn = 'any' | 'drop';
 export interface StorageShape {
   tracked?: TrackedItem[];
   checkIntervalMinutes?: number;
+  // Mirrors the toolbar badge: the number of active items with an
+  // unseenChange (it used to be a separate counter).
   badgeCount?: number;
   normalizedV2?: boolean;
   normalizedV3?: boolean;
@@ -104,7 +120,6 @@ export interface GetPriceMessage { action: 'getPrice'; }
 export interface StartSelectMessage { action: 'startSelect'; }
 export interface IsProductPageMessage { action: 'isProductPage'; }
 export interface RunCheckMessage { action: 'runCheck'; force?: boolean; url?: string; }
-export interface ClearBadgeMessage { action: 'clearBadge'; }
 
 export interface PickedItem {
   url: string;
@@ -133,19 +148,24 @@ export interface VisitUpdateMessage {
 export interface ImportItemsMessage { action: 'importItems'; items: unknown[]; }
 // alert: null removes the item's alert.
 export interface SetAlertMessage { action: 'setAlert'; url: string; alert: PriceAlert | null; }
+// archived: false resumes the item and checks it right away.
+export interface SetArchivedMessage { action: 'setArchived'; url: string; archived: boolean; }
+// Clears the unseen-change mark of one item, or of every item without a url.
+export interface MarkSeenMessage { action: 'markSeen'; url?: string; }
 
 export type Message =
   | GetPriceMessage
   | StartSelectMessage
   | IsProductPageMessage
   | RunCheckMessage
-  | ClearBadgeMessage
   | ManualSelectResultMessage
   | TrackItemMessage
   | RemoveItemMessage
   | VisitUpdateMessage
   | ImportItemsMessage
-  | SetAlertMessage;
+  | SetAlertMessage
+  | SetArchivedMessage
+  | MarkSeenMessage;
 
 export interface GetPriceResponse {
   price?: number;

@@ -27,6 +27,7 @@
         <div class="current-price-row">
           <span id="currentPrice" class="current-price"></span>
           <span id="currentBadge" class="badge" hidden></span>
+          <span id="currentLow" class="badge badge-down" hidden>All-time low</span>
         </div>
         <div id="currentNote" class="note"></div>
       </div>
@@ -42,7 +43,12 @@
       <h2 class="section-title">Tracked <span id="count" class="count"></span></h2>
       <span id="status" class="status" aria-live="polite"></span>
     </div>
+    <div id="unseenBar" class="unseen-bar" hidden>
+      <span id="unseenText" class="unseen-bar-text"></span>
+      <button id="seenAllBtn" class="link-btn">Mark all as seen</button>
+    </div>
     <ul id="list" class="list"></ul>
+    <button id="archivedLink" class="link-btn archived-link" hidden></button>
   </section>
 
   <script src="popup.js"></script>

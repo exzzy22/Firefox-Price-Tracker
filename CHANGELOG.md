@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- See which products changed: after a price-change notification the product
+  is highlighted in the popup (sorted to the top) and on the dashboard, with
+  a "▼ 12% · was €99.00" line comparing with the price you last saw. The
+  highlight clears when you open the product, its history or its
+  notification, or with "Mark all as seen". The dashboard has a Changed
+  filter.
+- All-time low: the lowest recorded price is tagged in the price history
+  and marked on the chart. The popup and dashboard show "All-time low" when a
+  product is at its lowest, and "Lowest €X (date)" otherwise. Notifications
+  say "new all-time low" when a price beats every earlier one.
+- Archive: stop checking a product without losing its history, alert or
+  picked price (Archive on the dashboard card). Archived products move to
+  an Archived filter and out of the popup list; visiting one still updates
+  its price quietly. Resume from the dashboard or from the popup on the
+  product's page, and it's checked right away. Archived products are kept
+  in backups.
+
+### Changed
+
+- The toolbar badge now counts the highlighted products, and opening the
+  popup no longer resets it.
+
 ## [0.6.0] — 2026-11-08
 
 ### Added

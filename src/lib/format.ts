@@ -1,5 +1,5 @@
 // Display helpers shared by the popup, details page and notifications.
-import { cleanNumber, extractCurrencySnippet, hasCurrencyMarker } from './price.js';
+import { cleanNumber, currencyCodeOf, extractCurrencySnippet, hasCurrencyMarker } from './price.js';
 import { sanitizeAlert } from './tracking.js';
 import type { HistoryEntry, TrackedItem } from './types.js';
 
@@ -121,6 +121,60 @@ export function priceRange(history: HistoryEntry[]): { min: number; max: number 
   return { min: Math.min(...prices), max: Math.max(...prices) };
 }
 
+export interface LowPoint {
+  price: number;
+  ts: number;
+}
+
+// Lowest recorded price, derived from the history (never stored). Ties go
+// to the earliest entry. null without a price, or when the entries' own
+// text names more than one currency: those numbers don't compare.
+export function allTimeLow(history: HistoryEntry[] | undefined): LowPoint | null {
+  const entries = (history ?? [])
+    .filter((e): e is HistoryEntry & { price: number } => finite(e.price))
+    .sort((a, b) => a.ts - b.ts);
+  if (!entries.length) return null;
+  const codes = new Set(entries.map(e => currencyCodeOf(e.raw)).filter(Boolean));
+  if (codes.size > 1) return null;
+  let low = entries[0]!;
+  for (const e of entries) if (e.price < low.price - 0.005) low = e;
+  return { price: low.price, ts: low.ts };
+}
+
+// The all-time low as the UI shows it. null until the item has had at least
+// two different prices: a single price is trivially its own low.
+export function lowInfo(item: Pick<TrackedItem, 'history' | 'lastPrice'>): (LowPoint & { current: boolean }) | null {
+  const low = allTimeLow(item.history);
+  const range = priceRange(item.history ?? []);
+  if (!low || !range || range.max - range.min < 0.005) return null;
+  return { ...low, current: finite(item.lastPrice) && Math.abs(item.lastPrice - low.price) < 0.005 };
+}
+
+// Whether the newest history entry (a price just committed) is lower than
+// every earlier one.
+export function isNewLow(item: Pick<TrackedItem, 'history'>): boolean {
+  const hist = item.history ?? [];
+  const last = hist[hist.length - 1];
+  if (!last || !finite(last.price)) return false;
+  const low = allTimeLow(hist);
+  return !!low && low.ts === last.ts && hist.some(h => h !== last && finite(h.price));
+}
+
+// "▼ 12% · was €99.00" for an item with an unseen change, comparing with the
+// price the user last saw. A price that changed and came back reads "Back to
+// €99.00". null without an unseen change.
+export function unseenSummary(item: Pick<TrackedItem, 'unseenChange' | 'lastPrice' | 'lastRaw' | 'currency'>): { text: string; trend: 'down' | 'up' | 'flat' } | null {
+  const u = item.unseenChange;
+  if (!u || !finite(u.from) || !finite(item.lastPrice)) return null;
+  const ch = change(u.from, item.lastPrice);
+  if (!ch) return { text: `Back to ${formatItemPrice(item)}`, trend: 'flat' };
+  const down = ch.delta < 0;
+  return {
+    text: `${down ? '▼' : '▲'} ${formatPct(ch.pct).replace(/^[−+]/, '')} · was ${formatPrice(u.from, item.currency, u.fromRaw)}`,
+    trend: down ? 'down' : 'up'
+  };
+}
+
 export function formatPct(pct: number): string {
   const abs = Math.abs(pct);
   const digits = abs < 10 ? 1 : 0;
@@ -160,6 +214,12 @@ export function relativeTime(
     }
   }
   return '';
+}
+
+// "Oct 1, 2026" in the user's locale.
+export function formatDay(ts: number | null | undefined): string {
+  if (!ts) return '';
+  return new Date(ts).toLocaleDateString(undefined, { dateStyle: 'medium' });
 }
 
 export function formatTimestamp(ts: number | null | undefined): string {

@@ -238,6 +238,34 @@ button { font-family: inherit; }
 .badge-down { color: var(--down); background: var(--down-soft); }
 .badge-up { color: var(--up); background: var(--up-soft); }
 .badge-neutral { color: var(--text-muted); background: var(--surface-2); }
+.badge-low { color: var(--down); background: var(--down-soft); }
+
+/* A button that reads as a text link ("Mark all as seen"). */
+.link-btn {
+  appearance: none;
+  border: 0;
+  background: none;
+  padding: 2px 0;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.link-btn:hover { text-decoration: underline; }
+.link-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+
+/* Marks an item whose price changed since the user last looked. */
+.unseen-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent);
+}
 
 .thumb {
   width: 40px;
@@ -512,6 +540,29 @@ body.popup { width: 380px; }
 
 .item-meta.is-warning { color: var(--warn); }
 .item-meta.is-pending { color: var(--accent); }
+.item-meta.is-changed { font-weight: 600; color: var(--accent); }
+.item-meta.is-changed.is-down { color: var(--down); }
+.item-meta.is-changed.is-up { color: var(--up); }
+
+.item-title .unseen-dot { margin-right: 6px; vertical-align: 1px; }
+.item.is-unseen { background: var(--accent-soft); }
+.item.is-unseen:hover { background: color-mix(in srgb, var(--accent) 14%, var(--bg)); }
+
+.item-low { color: var(--down); font-weight: 600; margin-left: 4px; }
+
+.unseen-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 4px 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.unseen-bar-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.archived-link { display: block; margin: 8px 6px 0; color: var(--text-muted); font-weight: 500; }
 
 .item-alert {
   display: inline-flex;
@@ -631,6 +682,38 @@ body.details {
   pointer-events: none;
 }
 
+.filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 6px;
+}
+
+.filter-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.filter-tab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.filter-tab:hover { color: var(--text); border-color: var(--text-muted); }
+.filter-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.filter-tab.is-active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.filter-count { font-variant-numeric: tabular-nums; color: inherit; opacity: 0.75; }
+
 .status-line {
   min-height: 20px;
   font-size: 12.5px;
@@ -658,6 +741,9 @@ body.details {
 }
 
 .item-card.is-warning { border-color: var(--warn-border); }
+.item-card.is-unseen { border-color: var(--info-border); box-shadow: inset 3px 0 0 var(--accent), var(--shadow); }
+.item-card.is-archived { background: var(--surface); box-shadow: none; }
+.item-card.is-archived .thumb, .item-card.is-archived .card-price, .item-card.is-archived .card-spark { opacity: 0.6; }
 
 .card-content {
   flex: 1;
@@ -723,6 +809,8 @@ body.details {
   font-weight: 500;
 }
 
+.chip-low { color: var(--down); background: var(--down-soft); }
+.chip-archived { color: var(--text-muted); }
 .chip-alert { color: var(--accent); background: var(--accent-soft); }
 .chip-alert.is-below { color: var(--down); background: var(--down-soft); }
 .chip-alert.is-above { color: var(--up); background: var(--up-soft); }
@@ -739,6 +827,18 @@ body.details {
 .notice .icon { margin-top: 1px; }
 .notice-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-border); }
 .notice-info { background: var(--info-soft); color: var(--accent); border: 1px solid var(--info-border); }
+
+.notice-change {
+  align-items: center;
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.notice-change.is-down .notice-text { color: var(--down); }
+.notice-change.is-up .notice-text { color: var(--up); }
+.notice-text { flex: 1; min-width: 0; }
 
 .card-foot {
   display: flex;
@@ -836,6 +936,18 @@ body.details {
 .chart-guide { stroke: var(--border); stroke-dasharray: 3 4; }
 .chart-label { fill: var(--text-muted); font-size: 12px; font-family: var(--font); font-variant-numeric: tabular-nums; }
 .chart-date { fill: var(--text-subtle); }
+.chart-low { fill: var(--down); stroke: var(--bg); stroke-width: 2; }
+
+.chart-caption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.chart-low-key { width: 8px; height: 8px; border-radius: 50%; background: var(--down); }
 
 .history-list {
   list-style: none;
@@ -858,6 +970,7 @@ body.details {
 
 .history-row:last-child { border-bottom: 0; }
 .history-price { font-weight: 600; }
+.history-tags { display: flex; flex-wrap: wrap; gap: 4px; }
 .history-time { color: var(--text-muted); text-align: right; }
 
 .sidebar {
@@ -949,13 +1062,14 @@ body.details {
   .card-top { flex-direction: column; gap: 2px; }
   .card-price-block { flex-direction: row; align-items: center; gap: 8px; }
   .card-spark { display: none; }
-  /* Five equal columns, icon over label, so the row fits a phone and never
-     wraps: a wrapping row would move "Remove" -> "Confirm" out from under
-     the finger between the two taps. */
+  /* Equal columns (six, or five on an archived card), icon over label, so
+     the row fits a phone and never wraps: a wrapping row would move
+     "Remove" -> "Confirm" out from under the finger between the two taps. */
   .item-actions {
     flex: 1;
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     margin: 0 -4px;
   }
   .details .item-actions .btn {

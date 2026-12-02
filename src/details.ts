@@ -3,21 +3,24 @@ import {
   cleanTitle,
   currencySymbol,
   formatAlert,
+  formatDay,
   formatItemPrice,
   formatPct,
   formatPrice,
   formatTimestamp,
   lastChange,
+  lowInfo,
   parsePriceInput,
   priceInputValue,
   priceRange,
-  relativeTime
+  relativeTime,
+  unseenSummary
 } from './lib/format.js';
 import { h, historyChart, icon, sparkline } from './lib/dom.js';
 import { siteName } from './lib/url.js';
 import type { AlertSide, ImportResponse, NotifyOn, PriceAlert, RunCheckResponse, TrackedItem } from './lib/types.js';
 
-import { FAIL_WARN_THRESHOLD, alertMatch, sanitizeAlert } from './lib/tracking.js';
+import { FAIL_WARN_THRESHOLD, alertMatch, isArchived, sanitizeAlert } from './lib/tracking.js';
 const DEFAULT_INTERVAL_MINUTES = 60;
 const INTERVAL_PRESETS = [15, 30, 60, 120, 240, 360, 720, 1440];
 
@@ -28,11 +31,20 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
 };
 
 type SortKey = 'added' | 'drop' | 'changed' | 'price-asc' | 'price-desc' | 'name';
+// Which items the list shows: active ones, only those with an unseen change,
+// or the archived ones. The popup links to #archived.
+type View = 'all' | 'changed' | 'archived';
+
+function viewFromHash(): View {
+  const v = location.hash.slice(1);
+  return v === 'changed' || v === 'archived' ? v : 'all';
+}
 
 let tracked: TrackedItem[] = [];
 let lastRunAt: number | null = null;
 let query = '';
 let sortKey: SortKey = 'added';
+let view: View = viewFromHash();
 const openHistory = new Set<string>();
 const openAlerts = new Set<string>();
 // What the user has typed into an open alert form. Kept outside the DOM so
@@ -85,10 +97,36 @@ function sorted(list: TrackedItem[]): TrackedItem[] {
   return indexed.sort(cmp[sortKey]).map(x => x.item);
 }
 
+function inView(item: TrackedItem): boolean {
+  if (view === 'archived') return isArchived(item);
+  if (isArchived(item)) return false;
+  return view === 'changed' ? !!item.unseenChange : true;
+}
+
 function filtered(list: TrackedItem[]): TrackedItem[] {
   const q = query.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter(i => `${i.title} ${siteName(i.url)}`.toLowerCase().includes(q));
+  return list.filter(i => inView(i) && (!q || `${i.title} ${siteName(i.url)}`.toLowerCase().includes(q)));
+}
+
+function markSeen(item: TrackedItem): void {
+  if (!item.unseenChange) return;
+  browser.runtime.sendMessage({ action: 'markSeen', url: item.url }).catch(() => setStatus('Could not update the item'));
+}
+
+function openItem(item: TrackedItem): void {
+  markSeen(item);
+  openTab(item.url).catch(() => { /* ignore */ });
+}
+
+async function setArchived(item: TrackedItem, archived: boolean): Promise<void> {
+  const res = await browser.runtime.sendMessage({ action: 'setArchived', url: item.url, archived }) as { saved?: boolean } | undefined;
+  if (!res?.saved) {
+    setStatus(archived ? 'Could not archive the item' : 'Could not resume the item');
+    return;
+  }
+  setStatus(archived
+    ? `Archived ${displayTitle(item)}. Its price isn’t checked until you resume it.`
+    : `Resumed ${displayTitle(item)} · checking the price now`, 8000);
 }
 
 function thumb(item: TrackedItem): HTMLElement {
@@ -158,7 +196,10 @@ async function checkOne(item: TrackedItem, btn: HTMLButtonElement): Promise<void
 
 function renderHistory(item: TrackedItem, panel: HTMLElement): void {
   const fmt = (n: number) => formatPrice(n, item.currency);
-  const chart = historyChart(item.history ?? [], fmt, ts => new Date(ts).toLocaleDateString(), panel.clientWidth || 640);
+  const low = lowInfo(item);
+  const lowText = low ? `All-time low ${fmt(low.price)} on ${formatDay(low.ts)}` : '';
+  const chart = historyChart(item.history ?? [], fmt, ts => new Date(ts).toLocaleDateString(), panel.clientWidth || 640,
+    low ? { ...low, label: lowText } : null);
   const entries = (item.history ?? []).slice().reverse();
   const rows = entries.map((e, idx) => {
     const older = entries[idx + 1];
@@ -166,11 +207,16 @@ function renderHistory(item: TrackedItem, panel: HTMLElement): void {
       ? ((e.price - older.price) / older.price) * 100 : null;
     return h('li', { className: 'history-row' },
       h('span', { className: 'history-price' }, formatPrice(e.price, item.currency, e.raw)),
-      pct != null && Math.abs(pct) >= 0.05 ? badge(pct) : h('span', { className: 'badge badge-neutral' }, idx === entries.length - 1 ? 'Added' : '—'),
+      h('span', { className: 'history-tags' },
+        pct != null && Math.abs(pct) >= 0.05 ? badge(pct) : h('span', { className: 'badge badge-neutral' }, idx === entries.length - 1 ? 'Added' : '—'),
+        low && e.ts === low.ts ? h('span', { className: 'badge badge-low' }, 'All-time low') : null),
       h('span', { className: 'history-time' }, formatTimestamp(e.ts)));
   });
   panel.replaceChildren(
-    chart ? h('div', { className: 'chart-wrap' }, chart) : h('p', { className: 'hint' }, 'The chart appears once the price has changed.'),
+    chart
+      ? h('div', { className: 'chart-wrap' }, chart,
+        low ? h('p', { className: 'chart-caption' }, h('span', { className: 'chart-low-key', 'aria-hidden': 'true' }), lowText) : null)
+      : h('p', { className: 'hint' }, 'The chart appears once the price has changed.'),
     h('ol', { className: 'history-list' }, ...rows));
 }
 
@@ -262,19 +308,30 @@ function renderAlertPanel(item: TrackedItem): HTMLFormElement {
 function renderCard(item: TrackedItem): HTMLElement {
   const site = siteName(item.url);
   const title = displayTitle(item);
-  const failing = (item.failedChecks ?? 0) >= FAIL_WARN_THRESHOLD;
+  const archived = isArchived(item);
+  const failing = !archived && (item.failedChecks ?? 0) >= FAIL_WARN_THRESHOLD;
+  const unseen = unseenSummary(item);
   const ch = lastChange(item);
   const since = changeSinceAdded(item);
   const range = priceRange(item.history ?? []);
+  const low = lowInfo(item);
   const trend = since ? (since.delta < 0 ? 'down' : 'up') : 'flat';
+  const fmt = (n: number) => formatPrice(n, item.currency);
 
   const titleLink = h('a', { className: 'card-title', href: item.url, title: item.title || item.url }, title);
-  titleLink.addEventListener('click', e => { e.preventDefault(); openTab(item.url).catch(() => { /* ignore */ }); });
+  titleLink.addEventListener('click', e => { e.preventDefault(); openItem(item); });
 
   const meta: (HTMLElement | string)[] = [h('span', { className: 'chip' }, site)];
-  meta.push(h('span', {}, `Checked ${relativeTime(item.lastChecked || item.updatedAt)}`));
-  if (range && range.max - range.min >= 0.005) {
-    meta.push(h('span', {}, `Low ${formatPrice(range.min, item.currency)} · High ${formatPrice(range.max, item.currency)}`));
+  meta.push(archived
+    ? h('span', { className: 'chip chip-archived' }, icon('archive', 12), `Archived ${relativeTime(item.archivedAt)}`)
+    : h('span', {}, `Checked ${relativeTime(item.lastChecked || item.updatedAt)}`));
+  if (low) {
+    meta.push(low.current
+      ? h('span', { className: 'chip chip-low', title: `Lowest price since ${formatDay(item.history?.[0]?.ts)}` }, 'All-time low')
+      : h('span', {}, `Lowest ${fmt(low.price)} (${formatDay(low.ts)})`));
+    meta.push(h('span', {}, `High ${fmt(range!.max)}`));
+  } else if (range && range.max - range.min >= 0.005) {
+    meta.push(h('span', {}, `Low ${fmt(range.min)} · High ${fmt(range.max)}`));
   }
   if (since) meta.push(h('span', {}, 'Since added ', badge(since.pct)));
   const alertText = formatAlert(item);
@@ -287,11 +344,19 @@ function renderCard(item: TrackedItem): HTMLElement {
   }
 
   const notices: HTMLElement[] = [];
+  if (unseen) {
+    const seenBtn = h('button', { className: 'link-btn' }, 'Mark as seen');
+    seenBtn.addEventListener('click', () => markSeen(item));
+    notices.push(h('div', { className: `notice notice-change is-${unseen.trend}` },
+      h('span', { className: 'unseen-dot', 'aria-hidden': 'true' }),
+      h('span', { className: 'notice-text' }, `Changed ${relativeTime(item.unseenChange?.at)}: ${unseen.text}`),
+      seenBtn));
+  }
   if (failing) {
     notices.push(h('div', { className: 'notice notice-warn' }, icon('alert', 15),
       h('span', {}, `Can’t check automatically (${item.lastError || 'no price found'}). Opening the page refreshes the price.`)));
   }
-  if (item.pending) {
+  if (item.pending && !archived) {
     notices.push(h('div', { className: 'notice notice-info' }, icon('clock', 15),
       h('span', {}, `New price ${formatPrice(item.pending.price, item.pending.currency ?? item.currency, item.pending.raw)} seen ${relativeTime(item.pending.firstSeen)} — confirming before it’s recorded.`)));
   }
@@ -302,15 +367,24 @@ function renderCard(item: TrackedItem): HTMLElement {
     const show = historyPanel.hidden;
     historyPanel.hidden = !show;
     histBtn.setAttribute('aria-expanded', String(show));
-    if (show) { openHistory.add(item.url); renderHistory(item, historyPanel); } else { openHistory.delete(item.url); }
+    if (show) { openHistory.add(item.url); renderHistory(item, historyPanel); markSeen(item); } else { openHistory.delete(item.url); }
   });
   // Rendered after insertion so the chart can size itself to the panel.
   if (!historyPanel.hidden) requestAnimationFrame(() => renderHistory(item, historyPanel));
 
   const openBtn = h('button', { className: 'btn btn-ghost' }, icon('external', 15), 'Open');
-  openBtn.addEventListener('click', () => { openTab(item.url).catch(() => { /* ignore */ }); });
-  const checkBtn = h('button', { className: 'btn btn-ghost' }, icon('refresh', 15), 'Check');
-  checkBtn.addEventListener('click', () => { checkOne(item, checkBtn).catch(() => setStatus('Check failed')); });
+  openBtn.addEventListener('click', () => openItem(item));
+  // Archived items aren't checked, so they get Resume instead of Check.
+  const checkBtn = archived ? null : h('button', { className: 'btn btn-ghost' }, icon('refresh', 15), 'Check');
+  checkBtn?.addEventListener('click', () => { checkOne(item, checkBtn).catch(() => setStatus('Check failed')); });
+  const archiveBtn = h('button', {
+    className: 'btn btn-ghost',
+    title: archived ? 'Check this price again' : 'Stop checking this price but keep its history'
+  }, icon(archived ? 'play' : 'archive', 15), archived ? 'Resume' : 'Archive');
+  archiveBtn.addEventListener('click', () => {
+    archiveBtn.disabled = true;
+    setArchived(item, !archived).catch(() => setStatus('Could not update the item')).finally(() => { archiveBtn.disabled = false; });
+  });
   const alertOpen = openAlerts.has(item.url);
   const alertBtn = h('button', {
     className: `btn btn-ghost${alertText ? ' is-active' : ''}`,
@@ -321,7 +395,8 @@ function renderCard(item: TrackedItem): HTMLElement {
 
   const spark = sparkline(item.history ?? [], trend);
 
-  return h('article', { className: `card item-card${failing ? ' is-warning' : ''}` },
+  const state = failing ? ' is-warning' : unseen ? ' is-unseen' : archived ? ' is-archived' : '';
+  return h('article', { className: `card item-card${state}` },
     thumb(item),
     h('div', { className: 'card-content' },
       h('div', { className: 'card-top' },
@@ -332,25 +407,69 @@ function renderCard(item: TrackedItem): HTMLElement {
       h('div', { className: 'card-meta' }, ...meta),
       ...notices,
       h('div', { className: 'card-foot' },
-        h('div', { className: 'item-actions' }, openBtn, histBtn, alertBtn, checkBtn, removeButton(item)),
+        h('div', { className: 'item-actions' }, openBtn, histBtn, alertBtn, checkBtn, archiveBtn, removeButton(item)),
         spark ? h('div', { className: 'card-spark' }, spark) : null),
       alertOpen ? renderAlertPanel(item) : null,
       historyPanel));
 }
 
+// Archived items count only as archived: not as tracked, cheaper or failing.
 function renderStats(): void {
-  const drops = tracked.filter(i => (changeSinceAdded(i)?.delta ?? 0) < 0).length;
-  const failing = tracked.filter(i => (i.failedChecks ?? 0) >= FAIL_WARN_THRESHOLD).length;
+  const active = tracked.filter(i => !isArchived(i));
+  const archived = tracked.length - active.length;
+  const drops = active.filter(i => (changeSinceAdded(i)?.delta ?? 0) < 0).length;
+  const failing = active.filter(i => (i.failedChecks ?? 0) >= FAIL_WARN_THRESHOLD).length;
   const stat = (value: string, label: string, cls = '') =>
     h('div', { className: `stat ${cls}` }, h('div', { className: 'stat-value' }, value), h('div', { className: 'stat-label' }, label));
   $('stats').replaceChildren(
-    stat(String(tracked.length), 'Tracked'),
+    stat(String(active.length), 'Tracked'),
     stat(String(drops), 'Cheaper than when added', drops ? 'is-good' : ''),
     stat(String(failing), 'Need attention', failing ? 'is-warn' : ''),
     stat(lastRunAt ? relativeTime(lastRunAt, Date.now(), 'short') : 'never', 'Last check', 'is-small'));
-  $('summary').textContent = tracked.length
-    ? `${tracked.length} product${tracked.length === 1 ? '' : 's'} · checked ${relativeTime(lastRunAt, Date.now(), 'short')}`
-    : 'Nothing tracked yet';
+  const parts: string[] = [];
+  if (active.length) parts.push(`${active.length} product${active.length === 1 ? '' : 's'}`);
+  if (archived) parts.push(`${archived} archived`);
+  if (active.length) parts.push(`checked ${relativeTime(lastRunAt, Date.now(), 'short')}`);
+  $('summary').textContent = parts.length ? parts.join(' · ') : 'Nothing tracked yet';
+}
+
+function setView(next: View): void {
+  view = next;
+  window.history.replaceState(null, '', next === 'all' ? location.pathname : `#${next}`);
+  renderList();
+}
+
+// The Changed and Archived tabs only appear while they have items; a view
+// that empties (the last change marked seen, the last item resumed) falls
+// back to the active list.
+function renderFilters(): void {
+  const active = tracked.filter(i => !isArchived(i));
+  const changed = active.filter(i => i.unseenChange).length;
+  const archived = tracked.length - active.length;
+  if ((view === 'changed' && !changed) || (view === 'archived' && !archived)) {
+    view = 'all';
+    window.history.replaceState(null, '', location.pathname);
+  }
+  const tab = (v: View, label: string, count: number) => {
+    const btn = h('button', { className: `filter-tab${view === v ? ' is-active' : ''}`, 'aria-pressed': String(view === v) },
+      v === 'changed' ? h('span', { className: 'unseen-dot', 'aria-hidden': 'true' }) : null,
+      label, h('span', { className: 'filter-count' }, String(count)));
+    btn.addEventListener('click', () => setView(v));
+    return btn;
+  };
+  const tabs = [tab('all', 'Tracking', active.length)];
+  if (changed) tabs.push(tab('changed', 'Changed', changed));
+  if (archived) tabs.push(tab('archived', 'Archived', archived));
+  let seenAll: HTMLButtonElement | null = null;
+  if (changed) {
+    seenAll = h('button', { className: 'link-btn' }, 'Mark all as seen');
+    seenAll.addEventListener('click', () => {
+      browser.runtime.sendMessage({ action: 'markSeen' }).catch(() => setStatus('Could not update the items'));
+    });
+  }
+  const filters = $('filters');
+  filters.hidden = tabs.length < 2;
+  filters.replaceChildren(h('div', { className: 'filter-tabs', role: 'group', 'aria-label': 'Show' }, ...tabs), ...(seenAll ? [seenAll] : []));
 }
 
 function focusInput(key: string, caret?: { start: number | null; end: number | null }): void {
@@ -373,6 +492,7 @@ function renderList(): void {
 
 function renderListContent(): void {
   renderStats();
+  renderFilters();
   const container = $('list');
   if (!tracked.length) {
     container.replaceChildren(h('div', { className: 'empty empty-lg' },
@@ -383,7 +503,12 @@ function renderListContent(): void {
   }
   const items = filtered(sorted(tracked));
   if (!items.length) {
-    container.replaceChildren(h('div', { className: 'empty' }, `Nothing matches “${query}”.`));
+    container.replaceChildren(query.trim()
+      ? h('div', { className: 'empty' }, `Nothing matches “${query}”.`)
+      : h('div', { className: 'empty empty-lg' },
+        icon('archive', 28),
+        h('strong', {}, 'Nothing being tracked right now'),
+        h('span', {}, 'Every product is archived. Resume one under Archived to check its price again.')));
     return;
   }
   container.replaceChildren(...items.map(renderCard));
